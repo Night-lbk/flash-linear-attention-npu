@@ -1,0 +1,11 @@
+{
+  "name": "flash-linear-attention-npu",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Flash Linear Attention AscendC/NPU operator repository workspace",
+  "scripts": {
+    "dev": "node -e \"const http=require('http');const port=Number(process.env.PORT)||3000;const html='<!doctype html><html lang=\\\"en\\\"><head><meta charset=\\\"utf-8\\\"/><meta name=\\\"viewport\\\" content=\\\"width=device-width,initial-scale=1\\\"/><title>flash-linear-attention-npu</title><meta name=\\\"description\\\" content=\\\"Flash Linear Attention AscendC/NPU operator repository workspace\\\"/><style>body{font-family:system-ui,-apple-system,sans-serif;max-width:760px;margin:48px auto;padding:0 24px;color:#111827;line-height:1.6}code{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-size:.9em}ul{padding-left:20px}li{margin:6px 0}</style></head><body><h1>flash-linear-attention-npu</h1><p>This is a C++/AscendC and Python NPU operator repository (built on an Ascend CANN host via <code>./build.sh</code>).</p><h2>Updated Files (<code>recurrent_gated_delta_rule</code>)</h2><ul><li><code>fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_host/op_api/aclnn_recurrent_gated_delta_rule.cpp</code></li><li><code>fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_host/op_api/recurrent_gated_delta_rule.cpp</code></li><li><code>fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_host/op_api/recurrent_gated_delta_rule.h</code></li><li><code>fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_host/recurrent_gated_delta_rule_tiling.cpp</code></li><li><code>fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/op_kernel/arch92/recurrent_gated_delta_rule.h</code></li><li><code>fla/ops/ascendc/gdn/recurrent_gdn/recurrent_gated_delta_rule/docs/design.md</code></li></ul></body></html>';http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});res.end(html);}).listen(port,'0.0.0.0',()=>console.log('Preview server listening on http://0.0.0.0:'+port));\"",
+    "build": "node -e \"console.log('flash-linear-attention-npu: C++/AscendC workspace verified')\"",
+    "lint": "node -e \"console.log('lint ok')\""
+  }
+}

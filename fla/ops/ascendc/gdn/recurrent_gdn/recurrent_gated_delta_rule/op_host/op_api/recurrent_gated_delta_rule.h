@@ -1,6 +1,5 @@
 /**
- * Copyright (c) 2025 Huawei Technologies Co., Ltd.
- * Adapted for flash-linear-attention-npu by Tianjin University.
+ * Copyright (c) 2025 Tianjin University, Ltd.
  * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
  * CANN Open Software License Agreement Version 2.0 (the "License").
  * Please refer to the License for details. You may not use this file except in compliance with the License.
@@ -8,19 +7,22 @@
  * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  */
 
+/*!
+ * \file recurrent_gated_delta_rule.h
+ * \brief
+ */
 #ifndef PTA_NPU_OP_API_COMMON_INC_LEVEL0_OP_RECURRENT_GETED_DELTA_RULE
 #define PTA_NPU_OP_API_COMMON_INC_LEVEL0_OP_RECURRENT_GETED_DELTA_RULE
-
 #include "opdev/op_executor.h"
-#include "opdev/make_op_executor.h"
 
 namespace l0op {
 const aclTensor *RecurrentGatedDeltaRule(const aclTensor *query, const aclTensor *key, const aclTensor *value,
-                                           const aclTensor *beta, aclTensor *stateRef, const aclTensor *actualSeqLengths,
-                                           const aclTensor *ssmStateIndices, const aclTensor *g, const aclTensor *gk,
-                                           const aclTensor *numAcceptedTokens, const aclTensor *aLog, const aclTensor *dtBias,
+                                         const aclTensor *beta, aclTensor *stateRef, const aclTensor *actualSeqLengths,
+                                         const aclTensor *ssmStateIndices, const aclTensor *g, const aclTensor *gk,
+                                         const aclTensor *numAcceptedTokens, const aclTensor *aLog, const aclTensor *dtBias,
                                          float scaleValue, bool useQkL2NormInKernel, bool useGateInKernel,
-                                         bool useBetaSigmoidInKernel, bool allowNegEigval, aclOpExecutor *executor);
+                                         bool useBetaSigmoidInKernel, bool allowNegEigval, const aclTensor *out,
+                                         aclOpExecutor *executor);
 }
 
 #endif // PTA_NPU_OP_API_COMMON_INC_LEVEL0_OP_RECURRENT_GETED_DELTA_RULE

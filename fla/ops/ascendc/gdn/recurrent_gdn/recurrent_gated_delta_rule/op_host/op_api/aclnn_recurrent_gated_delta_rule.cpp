@@ -19,6 +19,7 @@
 #include "op_common/log/log.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
@@ -39,6 +40,29 @@ struct Params {
     float scale;
     bool norm, rawGate, sigmoid, twice;
     aclTensor *out;
+};
+
+using Interval = std::pair<uintptr_t, uintptr_t>;
+
+enum TensorSlot : size_t {
+    SLOT_QUERY = 0,
+    SLOT_KEY,
+    SLOT_VALUE,
+    SLOT_OUT,
+    SLOT_STATE,
+    SLOT_BETA,
+    SLOT_G,
+    SLOT_ALOG,
+    SLOT_BIAS,
+    SLOT_LENGTHS,
+    SLOT_INDICES,
+    SLOT_ACCEPTED,
+    SLOT_COUNT
+};
+
+struct CheckedMeta {
+    std::array<Interval, SLOT_COUNT> ranges{};
+    std::array<bool, SLOT_COUNT> contiguous{};
 };
 
 inline uint64_t GetElementSize(const aclTensor *t)
@@ -70,15 +94,20 @@ inline bool CheckShapeValid(const aclTensor *t, std::initializer_list<int64_t> e
     return false;
 }
 
-// Validate every multiply/add before using an address or narrowing a DMA gap.
-inline bool CheckViewBoundsValid(const aclTensor *t)
+// Validate every multiply/add before using an address or narrowing a DMA gap,
+// and return the validated physical address span in a single pass.
+inline bool CheckViewBoundsAndRange(const aclTensor *t, Interval &outRange)
 {
-    if (!t) return true;
+    if (!t) {
+        outRange = {0, 0};
+        return true;
+    }
     const auto &shape = t->GetViewShape();
     const auto &stride = t->GetViewStrides();
     const auto &storageShape = t->GetStorageShape();
+    const uint64_t elemSize = GetElementSize(t);
     uint64_t storage = 1;
-    const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / GetElementSize(t);
+    const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / elemSize;
     for (size_t i = 0; i < storageShape.GetDimNum(); ++i) {
         int64_t n = storageShape.GetDim(i);
         if (n <= 0 || static_cast<uint64_t>(n) > limit / storage) return false;
@@ -94,17 +123,24 @@ inline bool CheckViewBoundsValid(const aclTensor *t)
         last += static_cast<uint64_t>(n - 1) * static_cast<uint64_t>(s);
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(t->GetStorageAddr());
-    return base != 0 && (last + 1) <= (std::numeric_limits<uintptr_t>::max() - base) / GetElementSize(t);
+    if (base == 0 || (last + 1) > (std::numeric_limits<uintptr_t>::max() - base) / elemSize) {
+        return false;
+    }
+    const uintptr_t begin = base + static_cast<uintptr_t>(static_cast<uint64_t>(offset) * elemSize);
+    const uintptr_t end = base + static_cast<uintptr_t>((last + 1) * elemSize);
+    outRange = {begin, end};
+    return true;
 }
 
-using Interval = std::pair<uintptr_t, uintptr_t>;
 inline Interval GetAddressRange(const aclTensor *t)
 {
+    const uint64_t elemSize = GetElementSize(t);
     uint64_t last = 0;
     for (size_t i = 0; i < t->GetViewShape().GetDimNum(); ++i)
-        last += (t->GetViewShape().GetDim(i) - 1) * t->GetViewStrides()[i];
-    uintptr_t begin = reinterpret_cast<uintptr_t>(t->GetStorageAddr()) + t->GetViewOffset() * GetElementSize(t);
-    return {begin, begin + (last + 1) * GetElementSize(t)};
+        last += static_cast<uint64_t>(t->GetViewShape().GetDim(i) - 1) * static_cast<uint64_t>(t->GetViewStrides()[i]);
+    uintptr_t begin = reinterpret_cast<uintptr_t>(t->GetStorageAddr()) +
+                      static_cast<uintptr_t>(static_cast<uint64_t>(t->GetViewOffset()) * elemSize);
+    return {begin, begin + static_cast<uintptr_t>((last + 1) * elemSize)};
 }
 
 inline std::vector<Interval> GetAddressIntervals(const aclTensor *t)
@@ -120,17 +156,20 @@ inline std::vector<Interval> GetAddressIntervals(const aclTensor *t)
         span *= axes[dense].second;
         ++dense;
     }
+    const uint64_t elemSize = GetElementSize(t);
     std::vector<uintptr_t> starts{GetAddressRange(t).first};
     for (size_t i = dense; i < axes.size(); ++i) {
         std::vector<uintptr_t> expanded;
+        expanded.reserve(starts.size() * axes[i].second);
         for (auto start : starts)
             for (uint64_t j = 0; j < axes[i].second; ++j)
-                expanded.push_back(start + j * axes[i].first * GetElementSize(t));
+                expanded.push_back(start + static_cast<uintptr_t>(j * axes[i].first * elemSize));
         starts.swap(expanded);
     }
     std::sort(starts.begin(), starts.end());
     std::vector<Interval> result;
-    for (auto start : starts) result.emplace_back(start, start + span * GetElementSize(t));
+    result.reserve(starts.size());
+    for (auto start : starts) result.emplace_back(start, start + static_cast<uintptr_t>(span * elemSize));
     return result;
 }
 
@@ -144,11 +183,12 @@ inline bool HasAddressOverlap(const std::vector<Interval> &a, const std::vector<
     return false;
 }
 
-inline bool HasTensorOverlap(const aclTensor *a, const aclTensor *b)
+inline bool HasTensorOverlapWithRanges(const aclTensor *a, Interval aRange, bool aContiguous,
+                                       const aclTensor *b, Interval bRange, bool bContiguous)
 {
     if (!a || !b) return false;
-    auto x = GetAddressRange(a), y = GetAddressRange(b);
-    if (x.second <= y.first || y.second <= x.first) return false;
+    if (aRange.second <= bRange.first || bRange.second <= aRange.first) return false;
+    if (aContiguous && bContiguous) return true;
     return HasAddressOverlap(GetAddressIntervals(a), GetAddressIntervals(b));
 }
 
@@ -160,7 +200,7 @@ inline bool CheckMatrixStridesValid(const aclTensor *t, size_t rowAxis)
         static_cast<uint64_t>(s[rowAxis] - 128) <= std::numeric_limits<uint32_t>::max() / GetElementSize(t);
 }
 
-inline aclnnStatus CheckParams(const Params &p)
+inline aclnnStatus CheckParams(const Params &p, CheckedMeta &meta)
 {
     using op::DataType;
     constexpr const char *entity = "aclnnRecurrentGatedDeltaRule";
@@ -192,7 +232,7 @@ inline aclnnStatus CheckParams(const Params &p)
         const char *expected;
         size_t rank; // Zero means the separately checked one/two-dimensional indices.
     };
-    const TensorRule tensors[] = {
+    const TensorRule tensors[SLOT_COUNT] = {
         {"query",p.q,{DataType::DT_BF16},"[bfloat16]",3},
         {"key",p.k,{DataType::DT_BF16},"[bfloat16]",3},
         {"value",p.v,{DataType::DT_BF16},"[bfloat16]",3},
@@ -254,8 +294,14 @@ inline aclnnStatus CheckParams(const Params &p)
     }
     if ((p.g && !CheckShapeValid(p.g,{t,hv},"g")) || (p.aLog && !CheckShapeValid(p.aLog,{hv},"A_log")) ||
         (p.bias && !CheckShapeValid(p.bias,{hv},"dt_bias")) || (p.accepted && !CheckShapeValid(p.accepted,{b},"num_accepted_tokens"))) return ACLNN_ERR_PARAM_INVALID;
-    for (const auto &input : tensors) {
-        if (input.second && !CheckViewBoundsValid(input.second)) {
+    for (size_t idx = 0; idx < SLOT_COUNT; ++idx) {
+        const auto &input = tensors[idx];
+        if (!input.second) {
+            meta.ranges[idx] = {0, 0};
+            meta.contiguous[idx] = true;
+            continue;
+        }
+        if (!CheckViewBoundsAndRange(input.second, meta.ranges[idx])) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity,input.first,
                 "view exceeds storage bounds, has invalid dimensions/strides, or overflows address arithmetic; shape="+
                 rgdn_error::ShapeText(input.second->GetViewShape())+", strides="+
@@ -263,6 +309,7 @@ inline aclnnStatus CheckParams(const Params &p)
                 ", storage="+rgdn_error::ShapeText(input.second->GetStorageShape()));
             return ACLNN_ERR_PARAM_INVALID;
         }
+        meta.contiguous[idx] = op::IsContiguous(input.second);
     }
     for (const auto &input : required) {
         if (input.second != p.q && input.second != p.k && input.second != p.v && input.second != p.state) continue;
@@ -273,39 +320,57 @@ inline aclnnStatus CheckParams(const Params &p)
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
-    if (!op::IsContiguous(p.out)) {
+    if (!meta.contiguous[SLOT_OUT]) {
         OP_LOGE_FOR_INVALID_STRIDE(entity,"out",rgdn_error::StrideText(p.out->GetViewStrides()),"contiguous [T,HV,128]");
         return ACLNN_ERR_PARAM_INVALID;
     }
-    // Fast proof for padding and permutations; exact intervals admit legal
-    // interleaved State views instead of treating an inconclusive proof as failure.
-    std::vector<std::pair<uint64_t,uint64_t>> axes;
-    const auto &shape = p.state->GetViewShape();
-    for (size_t i=0; i<4; ++i) if (shape.GetDim(i)>1)
-        axes.emplace_back(p.state->GetViewStrides()[i],shape.GetDim(i));
-    std::sort(axes.begin(),axes.end());
-    uint64_t span=1; bool disjoint=true;
-    for (auto axis:axes) {
-        if (axis.first<span) {disjoint=false; break;}
-        span+=(axis.second-1)*axis.first;
-    }
-    if (!disjoint) {
-        auto intervals=GetAddressIntervals(p.state);
-        for (size_t i=1;i<intervals.size();++i) if(intervals[i-1].second>intervals[i].first) {
-            OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity,"state",
-                "writable State elements overlap; strides="+rgdn_error::StrideText(p.state->GetViewStrides()));
-            return ACLNN_ERR_PARAM_INVALID;
+    const bool stateContiguous = meta.contiguous[SLOT_STATE];
+    if (!stateContiguous) {
+        // Fast proof for padding and permutations; exact intervals admit legal
+        // interleaved State views instead of treating an inconclusive proof as failure.
+        std::pair<uint64_t, uint64_t> axes[4];
+        size_t axisCount = 0;
+        const auto &shape = p.state->GetViewShape();
+        for (size_t i = 0; i < 4; ++i) {
+            if (shape.GetDim(i) > 1) {
+                axes[axisCount++] = {static_cast<uint64_t>(p.state->GetViewStrides()[i]),
+                                     static_cast<uint64_t>(shape.GetDim(i))};
+            }
+        }
+        std::sort(axes, axes + axisCount);
+        uint64_t span = 1;
+        bool disjoint = true;
+        for (size_t i = 0; i < axisCount; ++i) {
+            if (axes[i].first < span) { disjoint = false; break; }
+            span += (axes[i].second - 1) * axes[i].first;
+        }
+        if (!disjoint) {
+            auto intervals = GetAddressIntervals(p.state);
+            for (size_t i = 1; i < intervals.size(); ++i) if (intervals[i - 1].second > intervals[i].first) {
+                OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity,"state",
+                    "writable State elements overlap; strides="+rgdn_error::StrideText(p.state->GetViewStrides()));
+                return ACLNN_ERR_PARAM_INVALID;
+            }
         }
     }
-    for (const auto &input : tensors) {
-        if (std::string(input.first) == "state" || std::string(input.first) == "out") continue;
-        if (HasTensorOverlap(p.state,input.second) || HasTensorOverlap(p.out,input.second)) {
+    const Interval stateRange = meta.ranges[SLOT_STATE];
+    const Interval outRange = meta.ranges[SLOT_OUT];
+    for (size_t idx = 0; idx < SLOT_COUNT; ++idx) {
+        if (idx == SLOT_STATE || idx == SLOT_OUT) continue;
+        const auto &input = tensors[idx];
+        if (!input.second) continue;
+        const Interval inputRange = meta.ranges[idx];
+        const bool inputContiguous = meta.contiguous[idx];
+        const bool overlapsState = HasTensorOverlapWithRanges(
+            p.state, stateRange, stateContiguous, input.second, inputRange, inputContiguous);
+        if (overlapsState ||
+            HasTensorOverlapWithRanges(p.out, outRange, true, input.second, inputRange, inputContiguous)) {
             OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity,input.first,
-                std::string("read-only input overlaps writable ")+(HasTensorOverlap(p.state,input.second) ? "state" : "out"));
+                std::string("read-only input overlaps writable ")+(overlapsState ? "state" : "out"));
             return ACLNN_ERR_PARAM_INVALID;
         }
     }
-    if (HasTensorOverlap(p.state,p.out)) {
+    if (HasTensorOverlapWithRanges(p.state, stateRange, stateContiguous, p.out, outRange, true)) {
         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(entity,"state,out","writable State and out storage overlap");
         return ACLNN_ERR_PARAM_INVALID;
     }
@@ -340,7 +405,8 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
     const rgdn_check::Params params{query, key, value, beta, stateRef, actualSeqLengths,
         ssmStateIndices, g, gk, numAcceptedTokens, aLog, dtBias, scaleValue,
         useQkL2NormInKernel, useGateInKernel, useBetaSigmoidInKernel, allowNegEigval, out};
-    const aclnnStatus checkRet = rgdn_check::CheckParams(params);
+    rgdn_check::CheckedMeta meta;
+    const aclnnStatus checkRet = rgdn_check::CheckParams(params, meta);
     if (checkRet != ACLNN_SUCCESS) {
         return checkRet;
     }
@@ -361,39 +427,77 @@ aclnnStatus aclnnRecurrentGatedDeltaRuleGetWorkspaceSize(
 
     // Q/K/V and the writable State are genuine strided views. Never silently
     // materialize them: both their storage offset and their strides are ABI data.
-    const auto preserveView = [&](const aclTensor *tensor) -> const aclTensor * {
+    // Zero-offset contiguous descriptors already carry exact address and dense
+    // layout metadata and can be bound directly without allocating an L0 view.
+    const auto preserveView = [&](const aclTensor *tensor, rgdn_check::TensorSlot slot) -> const aclTensor * {
+        if (meta.contiguous[slot] && tensor->GetViewOffset() == 0) {
+            return tensor;
+        }
         return uniqueExecutor->CreateView(tensor, tensor->GetViewShape(), tensor->GetStorageShape(),
                                           tensor->GetViewStrides(), tensor->GetViewOffset());
     };
-    const auto queryView = preserveView(query);
-    const auto keyView = preserveView(key);
-    const auto valueView = preserveView(value);
-    auto stateView = uniqueExecutor->CreateView(stateRef, stateRef->GetViewShape(), stateRef->GetStorageShape(),
-                                               stateRef->GetViewStrides(), stateRef->GetViewOffset());
+    const auto queryView = preserveView(query, rgdn_check::SLOT_QUERY);
+    const auto keyView = preserveView(key, rgdn_check::SLOT_KEY);
+    const auto valueView = preserveView(value, rgdn_check::SLOT_VALUE);
+    aclTensor *stateView = (meta.contiguous[rgdn_check::SLOT_STATE] && stateRef->GetViewOffset() == 0) ?
+        stateRef :
+        uniqueExecutor->CreateView(stateRef, stateRef->GetViewShape(), stateRef->GetStorageShape(),
+                                   stateRef->GetViewStrides(), stateRef->GetViewOffset());
     if (!(queryView && keyView && valueView && stateView)) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: failed to preserve query/key/value/state views");
     return ACLNN_ERR_INNER_NULLPTR; }
 
-    const auto contiguous = [&](const aclTensor *tensor) -> const aclTensor * {
-        return tensor ? l0op::Contiguous(tensor, uniqueExecutor.get()) : nullptr;
+    // Note: Stable-ABI adapters construct ACL descriptors with flat 1D storageShape
+    // (logical_storage=false) even for dense 2D inputs such as beta, g, and 2D
+    // ssm_state_indices. Do NOT require GetStorageShape() == GetViewShape() here,
+    // otherwise every 2D PyTorch input misses the zero-cost fast path.
+    const auto contiguous = [&](const aclTensor *tensor, rgdn_check::TensorSlot slot) -> const aclTensor * {
+        if (tensor == nullptr) {
+            return nullptr;
+        }
+        if (meta.contiguous[slot] && tensor->GetViewOffset() == 0 &&
+            tensor->GetStorageFormat() == op::Format::FORMAT_ND &&
+            tensor->GetViewFormat() == op::Format::FORMAT_ND) {
+            return tensor;
+        }
+        return l0op::Contiguous(tensor, uniqueExecutor.get());
     };
-    const auto betaContiguous = contiguous(beta);
-    const auto lengthsContiguous = contiguous(actualSeqLengths);
-    const auto indicesContiguous = contiguous(ssmStateIndices);
-    const auto gContiguous = contiguous(g);
-    const auto acceptedContiguous = contiguous(numAcceptedTokens);
-    const auto aLogContiguous = useGateInKernel ? contiguous(aLog) : nullptr;
-    const auto biasContiguous = useGateInKernel ? contiguous(dtBias) : nullptr;
+    const auto betaContiguous = contiguous(beta, rgdn_check::SLOT_BETA);
+    const auto lengthsContiguous = contiguous(actualSeqLengths, rgdn_check::SLOT_LENGTHS);
+    const auto indicesContiguous = contiguous(ssmStateIndices, rgdn_check::SLOT_INDICES);
+    const auto gContiguous = contiguous(g, rgdn_check::SLOT_G);
+    const auto acceptedContiguous = contiguous(numAcceptedTokens, rgdn_check::SLOT_ACCEPTED);
+    const auto aLogContiguous = useGateInKernel ? contiguous(aLog, rgdn_check::SLOT_ALOG) : nullptr;
+    const auto biasContiguous = useGateInKernel ? contiguous(dtBias, rgdn_check::SLOT_BIAS) : nullptr;
     if (!(betaContiguous && lengthsContiguous && indicesContiguous && (!g || gContiguous) &&
               (!numAcceptedTokens || acceptedContiguous) && (!useGateInKernel || aLogContiguous) &&
               (!useGateInKernel || !dtBias || biasContiguous))) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: input Contiguous failed");
               return ACLNN_ERR_INNER_NULLPTR; }
+    // Write directly into zero-offset contiguous FORMAT_ND `out` to avoid a second
+    // AICore ViewCopy kernel launch; preserve ViewCopy fallback for offset slices
+    // or non-ND caller descriptors.
+    const aclTensor *targetOut = out;
+    if (out->GetViewOffset() != 0 ||
+        out->GetStorageFormat() != op::Format::FORMAT_ND ||
+        out->GetViewFormat() != op::Format::FORMAT_ND) {
+        auto *tmpOut = uniqueExecutor->AllocTensor(out->GetViewShape(), op::DataType::DT_BF16, op::Format::FORMAT_ND);
+        if (tmpOut == nullptr) {
+            REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: output allocation failed");
+            return ACLNN_ERR_INNER_NULLPTR;
+        }
+        tmpOut->SetStorageShape(out->GetViewShape());
+        tmpOut->SetOriginalShape(out->GetViewShape());
+        targetOut = tmpOut;
+    }
     const auto outRet = l0op::RecurrentGatedDeltaRule(
         queryView, keyView, valueView, betaContiguous, stateView, lengthsContiguous, indicesContiguous,
         gContiguous, nullptr, acceptedContiguous, aLogContiguous, biasContiguous, scaleValue,
-        useQkL2NormInKernel, useGateInKernel, useBetaSigmoidInKernel, allowNegEigval, uniqueExecutor.get());
+        useQkL2NormInKernel, useGateInKernel, useBetaSigmoidInKernel, allowNegEigval, targetOut,
+        uniqueExecutor.get());
     if (outRet == nullptr) { return ACLNN_ERR_INNER_NULLPTR; }
-    if (l0op::ViewCopy(outRet, out, uniqueExecutor.get()) == nullptr) { REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: output ViewCopy failed");
-    return ACLNN_ERR_INNER_NULLPTR; }
+    if (targetOut != out && l0op::ViewCopy(outRet, out, uniqueExecutor.get()) == nullptr) {
+        REPORT_INNER_ERR_MSG("EZ9999", "RecurrentGatedDeltaRule: output ViewCopy failed");
+        return ACLNN_ERR_INNER_NULLPTR;
+    }
     *workspaceSize = uniqueExecutor->GetWorkspaceSize();
     uniqueExecutor.ReleaseTo(executor);
     return ACLNN_SUCCESS;
